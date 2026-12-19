@@ -54,6 +54,9 @@
 // Apples usbmuxd, at least.
 #define NUM_RX_LOOPS 3
 
+// how long usb_disconnect() waits for cancelled transfers to complete, in milliseconds
+#define DISCONNECT_TIMEOUT 2000
+
 struct usb_device {
 	libusb_device_handle *handle;
 	uint8_t bus, address;
@@ -66,6 +69,7 @@ struct usb_device {
 	int wMaxPacketSize;
 	uint64_t speed;
 	struct libusb_device_descriptor devdesc;
+	int abandoned; // transfers did not finish cancelling; leaked, callbacks may still run
 };
 
 struct mode_context {
@@ -117,17 +121,35 @@ static void usb_disconnect(struct usb_device *dev)
 		libusb_cancel_transfer(xfer);
 	} ENDFOREACH
 
-	// Busy-wait until all xfers are closed
+	// Wait until all xfers are closed, but not forever: this runs on the main
+	// thread, and while it spins no client is served and no signal handled.
+	struct timeval start, now;
+	get_tick_count(&start);
 	while(collection_count(&dev->rx_xfers) || collection_count(&dev->tx_xfers) || collection_count(&dev->ctrl_xfers)) {
 		struct timeval tv;
 		int res;
 
-		tv.tv_sec = 0;
-		tv.tv_usec = 1000;
-		if((res = libusb_handle_events_timeout(NULL, &tv)) < 0) {
-			usbmuxd_log(LL_ERROR, "libusb_handle_events_timeout for usb_disconnect failed: %s", libusb_error_name(res));
-			break;
+		get_tick_count(&now);
+		if((now.tv_sec - start.tv_sec) * 1000 + (now.tv_usec - start.tv_usec) / 1000 > DISCONNECT_TIMEOUT) {
+			res = 0;
+		} else {
+			tv.tv_sec = 0;
+			tv.tv_usec = 1000;
+			res = libusb_handle_events_timeout(NULL, &tv);
+			if(res < 0) {
+				usbmuxd_log(LL_ERROR, "libusb_handle_events_timeout for usb_disconnect failed: %s", libusb_error_name(res));
+			} else {
+				continue;
+			}
 		}
+		// The callbacks of the remaining transfers still reference dev and its
+		// handle, so freeing them now would be a use-after-free. Leak them instead.
+		usbmuxd_log(LL_ERROR, "Device %d-%d: %d RX, %d TX and %d control transfers did not finish cancelling, abandoning the device",
+			dev->bus, dev->address, collection_count(&dev->rx_xfers), collection_count(&dev->tx_xfers), collection_count(&dev->ctrl_xfers));
+		dev->abandoned = 1;
+		dev->alive = 0;
+		collection_remove(&device_list, dev);
+		return;
 	}
 
 	collection_free(&dev->tx_xfers);
@@ -227,7 +249,7 @@ static void rx_callback(struct libusb_transfer *xfer)
 {
 	struct usb_device *dev = xfer->user_data;
 	usbmuxd_log(LL_SPEW, "RX callback dev %d-%d len %d status %d", dev->bus, dev->address, xfer->actual_length, xfer->status);
-	if(xfer->status == LIBUSB_TRANSFER_COMPLETED) {
+	if(xfer->status == LIBUSB_TRANSFER_COMPLETED && !dev->abandoned) {
 		device_data_input(dev, xfer->buffer, xfer->actual_length);
 		int res = libusb_submit_transfer(xfer);
 		if (res == 0)
