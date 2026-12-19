@@ -401,6 +401,7 @@ static int main_loop(int listenfd)
 				if(should_discover) {
 					should_discover = 0;
 					usbmuxd_log(LL_INFO, "Device discovery triggered");
+					usb_open_discovery_window();
 					usb_discover();
 				}
 			}
@@ -955,6 +956,8 @@ start_instance:
 	if(opt_disable_hotplug) {
 		usbmuxd_log(LL_NOTICE, "Automatic device discovery on hotplug disabled.");
 		usb_autodiscover(0); // discovery to be triggered by new instance
+		// the device that got this instance started may not be visible yet
+		usb_open_discovery_window();
 	}
 	if (opt_enable_exit) {
 		usbmuxd_log(LL_NOTICE, "Enabled exit on SIGUSR1 if no devices are attached. Start a new instance with \"--exit\" to trigger.");

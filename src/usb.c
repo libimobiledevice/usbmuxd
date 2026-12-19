@@ -57,6 +57,9 @@
 // how long usb_disconnect() waits for cancelled transfers to complete, in milliseconds
 #define DISCONNECT_TIMEOUT 2000
 
+// how long to keep looking for devices after a triggered discovery, in milliseconds
+#define DISCOVERY_WINDOW 10000
+
 struct usb_device {
 	libusb_device_handle *handle;
 	uint8_t bus, address;
@@ -88,6 +91,15 @@ static struct timeval next_dev_poll_time;
 static int devlist_failures;
 static int device_polling;
 static int device_hotplug = 1;
+static struct timeval discovery_window_end;
+
+static int discovery_window_active(void)
+{
+	struct timeval tv;
+	get_tick_count(&tv);
+	return (tv.tv_sec < discovery_window_end.tv_sec) ||
+		((tv.tv_sec == discovery_window_end.tv_sec) && (tv.tv_usec < discovery_window_end.tv_usec));
+}
 
 static int submit_ctrl_transfer(struct usb_device *usbdev, struct libusb_transfer *transfer)
 {
@@ -1010,6 +1022,33 @@ void usb_get_fds(struct fdlist *list)
 	free(usbfds);
 }
 
+/*
+ * Keep looking for new devices for a while, even with automatic discovery
+ * disabled: accept libusb hotplug arrivals and poll the device list.
+ *
+ * With udev activation, the instance started by the "add" event asks the
+ * running one to discover devices (SIGUSR2) while udev is still processing
+ * that event. libusb on Linux returns its cached device list, which only
+ * learns about the device once udev has finished processing the event and
+ * broadcasts it, so the scan done right away misses the device and nothing
+ * looked for it again. A device that could not be opened yet (permissions
+ * are applied by udev too) was missed the same way.
+ */
+void usb_open_discovery_window(void)
+{
+	struct timeval tv;
+	get_tick_count(&tv);
+	tv.tv_sec += DISCOVERY_WINDOW / 1000;
+	tv.tv_usec += (DISCOVERY_WINDOW % 1000) * 1000;
+	tv.tv_sec += tv.tv_usec / 1000000;
+	tv.tv_usec %= 1000000;
+	if ((tv.tv_sec > discovery_window_end.tv_sec) ||
+	    ((tv.tv_sec == discovery_window_end.tv_sec) && (tv.tv_usec > discovery_window_end.tv_usec))) {
+		discovery_window_end = tv;
+	}
+	usbmuxd_log(LL_DEBUG, "Looking for new devices for the next %d ms", DISCOVERY_WINDOW);
+}
+
 void usb_autodiscover(int enable)
 {
 	usbmuxd_log(LL_DEBUG, "usb polling enable: %d", enable);
@@ -1021,7 +1060,7 @@ static int dev_poll_remain_ms(void)
 {
 	int msecs;
 	struct timeval tv;
-	if(!device_polling)
+	if(!device_polling && !discovery_window_active())
 		return 100000; // devices will never be polled if this is > 0
 	get_tick_count(&tv);
 	msecs = (next_dev_poll_time.tv_sec - tv.tv_sec) * 1000;
@@ -1110,7 +1149,7 @@ static libusb_hotplug_callback_handle usb_hotplug_cb_handle;
 static int usb_hotplug_cb(libusb_context *ctx, libusb_device *device, libusb_hotplug_event event, void *user_data)
 {
 	if (LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED == event) {
-		if (device_hotplug) {
+		if (device_hotplug || discovery_window_active()) {
 			usb_device_add(device);
 		}
 	} else if (LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT == event) {
