@@ -966,6 +966,22 @@ start_instance:
 
 	usbmuxd_log(LL_NOTICE, "usbmuxd shutting down");
 	/*
+	 * The signals handled by main_loop() stay blocked outside of ppoll(), so
+	 * without this a teardown that gets stuck could only be ended with SIGKILL.
+	 * Restore the default action so that a second SIGTERM/SIGINT ends it.
+	 */
+	{
+		sigset_t set;
+		signal(SIGINT, SIG_DFL);
+		signal(SIGQUIT, SIG_DFL);
+		signal(SIGTERM, SIG_DFL);
+		sigemptyset(&set);
+		sigaddset(&set, SIGINT);
+		sigaddset(&set, SIGQUIT);
+		sigaddset(&set, SIGTERM);
+		sigprocmask(SIG_UNBLOCK, &set, NULL);
+	}
+	/*
 	 * Stop accepting clients and drop the pidfile lock before the teardown,
 	 * which can be slow (or hang on a stuck USB transfer). A new instance
 	 * started for a device that shows up meanwhile can then take over instead
