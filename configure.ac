@@ -137,7 +137,7 @@ fi
 AC_SUBST(udev_activation_rule)
 
 # Checks for header files.
-AC_CHECK_HEADERS([stdint.h stdlib.h string.h])
+AC_CHECK_HEADERS([stdint.h stdlib.h string.h sys/random.h])
 
 # Checks for typedefs, structures, and compiler characteristics.
 AC_C_CONST
@@ -152,7 +152,7 @@ AC_SEARCH_LIBS([clock_gettime],[rt posix4])
 
 # Checks for library functions.
 AC_CHECK_FUNCS([strcasecmp strdup strerror strndup malloc realloc])
-AC_CHECK_FUNCS([ppoll clock_gettime localtime_r])
+AC_CHECK_FUNCS([ppoll clock_gettime localtime_r getrandom arc4random_buf])
 
 # Check for operating system
 AC_MSG_CHECKING([whether to enable WIN32 build settings])
