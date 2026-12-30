@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <string.h>
+#include <time.h>
 #include <stdlib.h>
 #include <signal.h>
 #include <unistd.h>
@@ -77,6 +78,7 @@ static int opt_exit = 0;
 static int exit_signal = 0;
 static int daemon_pipe;
 static const char *listen_addr = NULL;
+static int lock_fd = -1;
 
 static int report_to_parent = 0;
 
@@ -254,6 +256,49 @@ static int create_socket(void)
 	return listenfd;
 }
 
+/* Fill *lock with the current holder of the lockfile lock (l_type is F_UNLCK if nobody holds it). */
+static int query_lockfile(struct flock *lock)
+{
+	int fd = open(lockfile, O_WRONLY|O_CREAT, 0644);
+	if (fd == -1) {
+		return -1;
+	}
+	memset(lock, 0, sizeof(*lock));
+	lock->l_type = F_WRLCK;
+	lock->l_whence = SEEK_SET;
+	lock->l_start = 0;
+	lock->l_len = 0;
+	lock->l_pid = 0;
+	fcntl(fd, F_GETLK, lock);
+	close(fd);
+	return 0;
+}
+
+/*
+ * After sending SIGUSR2 to the running instance, give it a moment and check
+ * whether it is still alive. With udev activation, the instance may already
+ * be on its way out (the "remove" event of a re-enumerating device ran
+ * "usbmuxd -x"), in which case it never handles SIGUSR2 and the new device
+ * would be left without a daemon. Returns 1 if the lock was released and this
+ * instance should take over.
+ */
+static int wait_for_lock_release(void)
+{
+	struct flock lock;
+	struct timespec ts = { 0, 50 * 1000000 };
+	int i;
+	for (i = 0; i < 20; i++) {
+		nanosleep(&ts, NULL);
+		if (query_lockfile(&lock) < 0) {
+			return 0;
+		}
+		if (lock.l_type == F_UNLCK) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 static void handle_signal(int sig)
 {
 	if (sig != SIGUSR1 && sig != SIGUSR2) {
@@ -356,6 +401,7 @@ static int main_loop(int listenfd)
 				if(should_discover) {
 					should_discover = 0;
 					usbmuxd_log(LL_INFO, "Device discovery triggered");
+					usb_open_discovery_window();
 					usb_discover();
 				}
 			}
@@ -714,18 +760,11 @@ int main(int argc, char *argv[])
 	signal(SIGPIPE, SIG_IGN);
 
 	if (lockfile) {
-		res = lfd = open(lockfile, O_WRONLY|O_CREAT, 0644);
+		res = query_lockfile(&lock);
 		if(res == -1) {
 			usbmuxd_log(LL_FATAL, "Could not open lockfile");
 			goto terminate;
 		}
-		lock.l_type = F_WRLCK;
-		lock.l_whence = SEEK_SET;
-		lock.l_start = 0;
-		lock.l_len = 0;
-		lock.l_pid = 0;
-		fcntl(lfd, F_GETLK, &lock);
-		close(lfd);
 	}
 	if (lockfile && lock.l_type != F_UNLCK) {
 		if (opt_exit) {
@@ -754,6 +793,9 @@ int main(int argc, char *argv[])
 					if (kill(lock.l_pid, SIGUSR2) < 0) {
 						usbmuxd_log(LL_FATAL, "Could not deliver SIGUSR2 to pid %d", lock.l_pid);
 						res = -1;
+					} else if (wait_for_lock_release()) {
+						usbmuxd_log(LL_NOTICE, "Instance with pid %d exited without handling the device. Taking over.", lock.l_pid);
+						goto start_instance;
 					}
 				} else {
 					usbmuxd_log(LL_ERROR, "Could not determine pid of the other running instance!");
@@ -763,6 +805,7 @@ int main(int argc, char *argv[])
 			goto terminate;
 		}
 	}
+start_instance:
 	if (lockfile) {
 		unlink(lockfile);
 	}
@@ -795,6 +838,7 @@ int main(int argc, char *argv[])
 			usbmuxd_log(LL_FATAL, "Locking pidfile '%s' failed!", lockfile);
 			goto terminate;
 		}
+		lock_fd = lfd;
 		sprintf(pids, "%d", getpid());
 		if ((size_t)(res = write(lfd, pids, strlen(pids))) != strlen(pids)) {
 			usbmuxd_log(LL_FATAL, "Could not write pidfile!");
@@ -912,6 +956,8 @@ int main(int argc, char *argv[])
 	if(opt_disable_hotplug) {
 		usbmuxd_log(LL_NOTICE, "Automatic device discovery on hotplug disabled.");
 		usb_autodiscover(0); // discovery to be triggered by new instance
+		// the device that got this instance started may not be visible yet
+		usb_open_discovery_window();
 	}
 	if (opt_enable_exit) {
 		usbmuxd_log(LL_NOTICE, "Enabled exit on SIGUSR1 if no devices are attached. Start a new instance with \"--exit\" to trigger.");
@@ -922,6 +968,33 @@ int main(int argc, char *argv[])
 		usbmuxd_log(LL_FATAL, "main_loop failed");
 
 	usbmuxd_log(LL_NOTICE, "usbmuxd shutting down");
+	/*
+	 * The signals handled by main_loop() stay blocked outside of ppoll(), so
+	 * without this a teardown that gets stuck could only be ended with SIGKILL.
+	 * Restore the default action so that a second SIGTERM/SIGINT ends it.
+	 */
+	{
+		sigset_t set;
+		signal(SIGINT, SIG_DFL);
+		signal(SIGQUIT, SIG_DFL);
+		signal(SIGTERM, SIG_DFL);
+		sigemptyset(&set);
+		sigaddset(&set, SIGINT);
+		sigaddset(&set, SIGQUIT);
+		sigaddset(&set, SIGTERM);
+		sigprocmask(SIG_UNBLOCK, &set, NULL);
+	}
+	/*
+	 * Stop accepting clients and drop the pidfile lock before the teardown,
+	 * which can be slow (or hang on a stuck USB transfer). A new instance
+	 * started for a device that shows up meanwhile can then take over instead
+	 * of signalling an instance that is going away.
+	 */
+	close(listenfd);
+	if (lock_fd >= 0) {
+		close(lock_fd);
+		lock_fd = -1;
+	}
 	device_kill_connections();
 	usb_shutdown();
 	device_shutdown();

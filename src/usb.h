@@ -69,6 +69,7 @@ int usb_get_timeout(void);
 int usb_send(struct usb_device *dev, const unsigned char *buf, int length);
 int usb_discover(void);
 void usb_autodiscover(int enable);
+void usb_open_discovery_window(void);
 int usb_process(void);
 int usb_process_timeout(int msec);
 

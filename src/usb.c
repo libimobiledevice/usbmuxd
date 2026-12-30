@@ -54,6 +54,16 @@
 // Apples usbmuxd, at least.
 #define NUM_RX_LOOPS 3
 
+// how long usb_disconnect() waits for cancelled transfers to complete, in milliseconds
+#define DISCONNECT_TIMEOUT 2000
+
+// how long to keep looking for devices after a triggered discovery, in milliseconds
+#define DISCOVERY_WINDOW 10000
+
+// at most this many rediscoveries after transfer errors per REDISCOVERY_PERIOD milliseconds
+#define MAX_REDISCOVERIES 5
+#define REDISCOVERY_PERIOD 60000
+
 struct usb_device {
 	libusb_device_handle *handle;
 	uint8_t bus, address;
@@ -66,6 +76,9 @@ struct usb_device {
 	int wMaxPacketSize;
 	uint64_t speed;
 	struct libusb_device_descriptor devdesc;
+	int abandoned; // transfers did not finish cancelling; leaked, callbacks may still run
+	int removed; // device_remove() was already called (libusb reported it gone)
+	int xfer_error; // an RX/TX transfer failed
 };
 
 struct mode_context {
@@ -84,6 +97,15 @@ static struct timeval next_dev_poll_time;
 static int devlist_failures;
 static int device_polling;
 static int device_hotplug = 1;
+static struct timeval discovery_window_end;
+
+static int discovery_window_active(void)
+{
+	struct timeval tv;
+	get_tick_count(&tv);
+	return (tv.tv_sec < discovery_window_end.tv_sec) ||
+		((tv.tv_sec == discovery_window_end.tv_sec) && (tv.tv_usec < discovery_window_end.tv_usec));
+}
 
 static int submit_ctrl_transfer(struct usb_device *usbdev, struct libusb_transfer *transfer)
 {
@@ -117,17 +139,35 @@ static void usb_disconnect(struct usb_device *dev)
 		libusb_cancel_transfer(xfer);
 	} ENDFOREACH
 
-	// Busy-wait until all xfers are closed
+	// Wait until all xfers are closed, but not forever: this runs on the main
+	// thread, and while it spins no client is served and no signal handled.
+	struct timeval start, now;
+	get_tick_count(&start);
 	while(collection_count(&dev->rx_xfers) || collection_count(&dev->tx_xfers) || collection_count(&dev->ctrl_xfers)) {
 		struct timeval tv;
 		int res;
 
-		tv.tv_sec = 0;
-		tv.tv_usec = 1000;
-		if((res = libusb_handle_events_timeout(NULL, &tv)) < 0) {
-			usbmuxd_log(LL_ERROR, "libusb_handle_events_timeout for usb_disconnect failed: %s", libusb_error_name(res));
-			break;
+		get_tick_count(&now);
+		if((now.tv_sec - start.tv_sec) * 1000 + (now.tv_usec - start.tv_usec) / 1000 > DISCONNECT_TIMEOUT) {
+			res = 0;
+		} else {
+			tv.tv_sec = 0;
+			tv.tv_usec = 1000;
+			res = libusb_handle_events_timeout(NULL, &tv);
+			if(res < 0) {
+				usbmuxd_log(LL_ERROR, "libusb_handle_events_timeout for usb_disconnect failed: %s", libusb_error_name(res));
+			} else {
+				continue;
+			}
 		}
+		// The callbacks of the remaining transfers still reference dev and its
+		// handle, so freeing them now would be a use-after-free. Leak them instead.
+		usbmuxd_log(LL_ERROR, "Device %d-%d: %d RX, %d TX and %d control transfers did not finish cancelling, abandoning the device",
+			dev->bus, dev->address, collection_count(&dev->rx_xfers), collection_count(&dev->tx_xfers), collection_count(&dev->ctrl_xfers));
+		dev->abandoned = 1;
+		dev->alive = 0;
+		collection_remove(&device_list, dev);
+		return;
 	}
 
 	collection_free(&dev->tx_xfers);
@@ -140,10 +180,40 @@ static void usb_disconnect(struct usb_device *dev)
 	free(dev);
 }
 
+/*
+ * A device dropped because a transfer failed may still be on the bus: after a
+ * suspend/resume cycle, for example, transfers fail with errors but the device
+ * stays attached at the same address, and neither udev nor libusb hotplug
+ * report it again. Look for it for a while so it gets set up again.
+ */
+static void rediscover_after_error(struct usb_device *usbdev)
+{
+	static struct timeval period_start;
+	static int count;
+	struct timeval now;
+	get_tick_count(&now);
+	if (count == 0 || (now.tv_sec - period_start.tv_sec) * 1000 + (now.tv_usec - period_start.tv_usec) / 1000 > REDISCOVERY_PERIOD) {
+		period_start = now;
+		count = 0;
+	}
+	if (count >= MAX_REDISCOVERIES) {
+		usbmuxd_log(LL_DEBUG, "Not looking for device %d-%d again, too many transfer errors", usbdev->bus, usbdev->address);
+		return;
+	}
+	count++;
+	usbmuxd_log(LL_INFO, "Device %d-%d dropped after a transfer error, looking for it again", usbdev->bus, usbdev->address);
+	usb_open_discovery_window();
+}
+
 static void reap_dead_devices(void) {
 	FOREACH(struct usb_device *usbdev, &device_list) {
 		if(!usbdev->alive) {
-			device_remove(usbdev);
+			if(!usbdev->removed) {
+				device_remove(usbdev);
+				if(usbdev->xfer_error) {
+					rediscover_after_error(usbdev);
+				}
+			}
 			usb_disconnect(usbdev);
 		}
 	} ENDFOREACH
@@ -184,6 +254,8 @@ static void tx_callback(struct libusb_transfer *xfer)
 		}
 		// we can't usb_disconnect here due to a deadlock, so instead mark it as dead and reap it after processing events
 		// we'll do device_remove there too
+		if(xfer->status != LIBUSB_TRANSFER_CANCELLED)
+			dev->xfer_error = 1;
 		dev->alive = 0;
 	}
 	if(xfer->buffer)
@@ -227,7 +299,7 @@ static void rx_callback(struct libusb_transfer *xfer)
 {
 	struct usb_device *dev = xfer->user_data;
 	usbmuxd_log(LL_SPEW, "RX callback dev %d-%d len %d status %d", dev->bus, dev->address, xfer->actual_length, xfer->status);
-	if(xfer->status == LIBUSB_TRANSFER_COMPLETED) {
+	if(xfer->status == LIBUSB_TRANSFER_COMPLETED && !dev->abandoned) {
 		device_data_input(dev, xfer->buffer, xfer->actual_length);
 		int res = libusb_submit_transfer(xfer);
 		if (res == 0)
@@ -263,6 +335,8 @@ static void rx_callback(struct libusb_transfer *xfer)
 		}
 	}
 
+	if(xfer->status != LIBUSB_TRANSFER_CANCELLED && !dev->abandoned)
+		dev->xfer_error = 1;
 	free(xfer->buffer);
 	collection_remove(&dev->rx_xfers, xfer);
 	libusb_free_transfer(xfer);
@@ -988,6 +1062,33 @@ void usb_get_fds(struct fdlist *list)
 	free(usbfds);
 }
 
+/*
+ * Keep looking for new devices for a while, even with automatic discovery
+ * disabled: accept libusb hotplug arrivals and poll the device list.
+ *
+ * With udev activation, the instance started by the "add" event asks the
+ * running one to discover devices (SIGUSR2) while udev is still processing
+ * that event. libusb on Linux returns its cached device list, which only
+ * learns about the device once udev has finished processing the event and
+ * broadcasts it, so the scan done right away misses the device and nothing
+ * looked for it again. A device that could not be opened yet (permissions
+ * are applied by udev too) was missed the same way.
+ */
+void usb_open_discovery_window(void)
+{
+	struct timeval tv;
+	get_tick_count(&tv);
+	tv.tv_sec += DISCOVERY_WINDOW / 1000;
+	tv.tv_usec += (DISCOVERY_WINDOW % 1000) * 1000;
+	tv.tv_sec += tv.tv_usec / 1000000;
+	tv.tv_usec %= 1000000;
+	if ((tv.tv_sec > discovery_window_end.tv_sec) ||
+	    ((tv.tv_sec == discovery_window_end.tv_sec) && (tv.tv_usec > discovery_window_end.tv_usec))) {
+		discovery_window_end = tv;
+	}
+	usbmuxd_log(LL_DEBUG, "Looking for new devices for the next %d ms", DISCOVERY_WINDOW);
+}
+
 void usb_autodiscover(int enable)
 {
 	usbmuxd_log(LL_DEBUG, "usb polling enable: %d", enable);
@@ -999,7 +1100,7 @@ static int dev_poll_remain_ms(void)
 {
 	int msecs;
 	struct timeval tv;
-	if(!device_polling)
+	if(!device_polling && !discovery_window_active())
 		return 100000; // devices will never be polled if this is > 0
 	get_tick_count(&tv);
 	msecs = (next_dev_poll_time.tv_sec - tv.tv_sec) * 1000;
@@ -1088,7 +1189,7 @@ static libusb_hotplug_callback_handle usb_hotplug_cb_handle;
 static int usb_hotplug_cb(libusb_context *ctx, libusb_device *device, libusb_hotplug_event event, void *user_data)
 {
 	if (LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED == event) {
-		if (device_hotplug) {
+		if (device_hotplug || discovery_window_active()) {
 			usb_device_add(device);
 		}
 	} else if (LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT == event) {
@@ -1097,7 +1198,10 @@ static int usb_hotplug_cb(libusb_context *ctx, libusb_device *device, libusb_hot
 		FOREACH(struct usb_device *usbdev, &device_list) {
 			if(usbdev->bus == bus && usbdev->address == address) {
 				usbdev->alive = 0;
-				device_remove(usbdev);
+				if(!usbdev->removed) {
+					device_remove(usbdev);
+					usbdev->removed = 1;
+				}
 				break;
 			}
 		} ENDFOREACH
@@ -1163,7 +1267,8 @@ void usb_shutdown(void)
 #endif
 
 	FOREACH(struct usb_device *usbdev, &device_list) {
-		device_remove(usbdev);
+		if(!usbdev->removed)
+			device_remove(usbdev);
 		usb_disconnect(usbdev);
 	} ENDFOREACH
 	collection_free(&device_list);
