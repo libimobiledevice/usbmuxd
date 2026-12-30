@@ -602,9 +602,12 @@ int config_get_device_record(const char *udid, char **record_data, uint64_t *rec
 	char *device_record_file = string_concat(config_path, DIR_SEP_S, udid, CONFIG_EXT, NULL);
 
 	/* read file */
+	errno = 0;
 	buffer_read_from_filename(device_record_file, record_data, record_size);
 	if (!*record_data) {
-		usbmuxd_log(LL_ERROR, "ERROR: Failed to read '%s': %s", device_record_file, strerror(errno));
+		int err = errno;
+		/* a missing record is expected for a device that has not been paired */
+		usbmuxd_log((err == ENOENT) ? LL_INFO : LL_ERROR, "%s: Failed to read '%s': %s", __func__, device_record_file, strerror(err));
 		res = -ENOENT;
 	}
 	free(device_record_file);
