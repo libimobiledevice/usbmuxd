@@ -59,6 +59,7 @@ struct usb_device {
 	uint8_t bus, address;
 	char serial[256];
 	int alive;
+	int added; // device_add() succeeded and device_remove() was not called yet
 	uint8_t interface, ep_in, ep_out;
 	struct collection rx_xfers;
 	struct collection tx_xfers;
@@ -140,10 +141,19 @@ static void usb_disconnect(struct usb_device *dev)
 	free(dev);
 }
 
+// device_remove() only for devices that were added to the device list, and only once
+static void usb_device_remove(struct usb_device *usbdev)
+{
+	if(usbdev->added) {
+		usbdev->added = 0;
+		device_remove(usbdev);
+	}
+}
+
 static void reap_dead_devices(void) {
 	FOREACH(struct usb_device *usbdev, &device_list) {
 		if(!usbdev->alive) {
-			device_remove(usbdev);
+			usb_device_remove(usbdev);
 			usb_disconnect(usbdev);
 		}
 	} ENDFOREACH
@@ -341,6 +351,7 @@ static void get_serial_callback(struct libusb_transfer *transfer)
 		usb_disconnect(usbdev);
 		return;
 	}
+	usbdev->added = 1;
 
 	// Spin up NUM_RX_LOOPS parallel usb data retrieval loops
 	// Old usbmuxds used only 1 rx loop, but that leaves the
@@ -357,7 +368,7 @@ static void get_serial_callback(struct libusb_transfer *transfer)
 	if (rx_loops == NUM_RX_LOOPS) {
 		usbmuxd_log(LL_FATAL, "Failed to start any RX loop for device %d-%d",
 					usbdev->bus, usbdev->address);
-		device_remove(usbdev);
+		usb_device_remove(usbdev);
 		usb_disconnect(usbdev);
 		return;
 	} else if (rx_loops > 0) {
@@ -1097,7 +1108,7 @@ static int usb_hotplug_cb(libusb_context *ctx, libusb_device *device, libusb_hot
 		FOREACH(struct usb_device *usbdev, &device_list) {
 			if(usbdev->bus == bus && usbdev->address == address) {
 				usbdev->alive = 0;
-				device_remove(usbdev);
+				usb_device_remove(usbdev);
 				break;
 			}
 		} ENDFOREACH
@@ -1163,7 +1174,7 @@ void usb_shutdown(void)
 #endif
 
 	FOREACH(struct usb_device *usbdev, &device_list) {
-		device_remove(usbdev);
+		usb_device_remove(usbdev);
 		usb_disconnect(usbdev);
 	} ENDFOREACH
 	collection_free(&device_list);
