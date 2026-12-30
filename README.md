@@ -113,6 +113,27 @@ usbmuxd --help
 man usbmuxd
 ```
 
+## Troubleshooting
+
+### Pairing fails with an SSL error / the device asks to "Trust" on every connect
+
+If the log shows `lockdown error -5` (`LOCKDOWN_E_SSL_ERROR`) or the iOS device
+asks to trust the computer every time it is plugged in, the system-wide
+cryptographic policy may be rejecting the TLS parameters used by Apple devices
+during pairing.
+
+This is known to happen on Fedora and RHEL-based distributions, which enforce a
+system-wide crypto policy (`update-crypto-policies`). There you can relax the
+policy with:
+```shell
+sudo update-crypto-policies --set LEGACY
+```
+and unplug/re-plug the device. This lowers the security level for all
+applications on the system; revert with `--set DEFAULT` if it does not help.
+
+To see what is going on, run usbmuxd in verbose mode (`usbmuxd -v -f`) and look
+for lockdown errors in the output.
+
 ## Contributing
 
 We welcome contributions from anyone and are grateful for every pull request!
@@ -166,4 +187,4 @@ iPadOS, tvOS, watchOS, and macOS are trademarks of Apple Inc.
 usbmuxd is an independent software application and has not been
 authorized, sponsored, or otherwise approved by Apple Inc.
 
-README Updated on: 2024-12-02
+README Updated on: 2026-12-30
