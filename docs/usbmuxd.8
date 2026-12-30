@@ -57,6 +57,14 @@ SIGUSR1 to running instance) and exit.
 Notify a running instance to exit even if there are still devices connected
 (always works) and exit.
 .TP
+.B \-p, \-\-no-preflight
+Disable the lockdownd preflight on new devices. By default, usbmuxd connects to
+lockdownd on each new device and, if the device is not paired with this host,
+attempts to pair with it. A device that is still on the set-up screen accepts
+this pairing without any confirmation, which leaves a pairing record for the
+device on this host. Use this option to prevent usbmuxd from pairing
+automatically.
+.TP
 .B \-v, \-\-verbose
 be verbose (use twice or more to increase verbose level).
 .TP
