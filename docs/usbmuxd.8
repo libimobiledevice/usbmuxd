@@ -65,6 +65,15 @@ this pairing without any confirmation, which leaves a pairing record for the
 device on this host. Use this option to prevent usbmuxd from pairing
 automatically.
 .TP
+.B \-\-socket-group GROUP
+Make the UNIX listening socket owned by group GROUP and restrict access to it
+to the owner and that group (mode 0660). Without this option, the socket is
+accessible by all users (mode 0666), as libusbmuxd and the idevice* tools
+connect to it as the calling user. Make sure that all users who need access to
+devices are members of GROUP. There is no default group, as there is no
+common group for all regular users across systems. Has no effect on TCP
+listening sockets.
+.TP
 .B \-P, \-\-pidfile PATH
 Specify a different location for the pid file, or pass NONE to disable it.
 Default: /var/run/usbmuxd.pid

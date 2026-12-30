@@ -77,6 +77,9 @@ static int opt_exit = 0;
 static int exit_signal = 0;
 static int daemon_pipe;
 static const char *listen_addr = NULL;
+static const char *socket_group = NULL;
+
+#define OPT_SOCKET_GROUP 256
 
 static int report_to_parent = 0;
 
@@ -229,7 +232,23 @@ static int create_socket(void)
 			usbmuxd_log(LL_FATAL, "bind() failed: %s", strerror(errno));
 			return -1;
 		}
-		chmod(socket_addr, 0666);
+
+		mode_t socket_mode = 0666;
+		if (socket_group) {
+			struct group *gr = getgrnam(socket_group);
+			if (!gr) {
+				usbmuxd_log(LL_FATAL, "ERROR: Group '%s' not found", socket_group);
+				return -1;
+			}
+			if (chown(socket_addr, (uid_t)-1, gr->gr_gid) != 0) {
+				usbmuxd_log(LL_FATAL, "ERROR: chown(%s, group %s) failed: %s", socket_addr, socket_group, strerror(errno));
+				return -1;
+			}
+			socket_mode = 0660;
+		}
+		if (chmod(socket_addr, socket_mode) != 0) {
+			usbmuxd_log(LL_WARNING, "%s: chmod(%s, %04o) failed: %s", __func__, socket_addr, (unsigned int)socket_mode, strerror(errno));
+		}
 
 		snprintf(listen_addr_str, sizeof(listen_addr_str), "%s", socket_addr);
 	}
@@ -524,6 +543,8 @@ static void usage()
 	printf("  -S, --socket ADDR:PORT | PATH   Specify source ADDR and PORT or a UNIX\n");
 	printf("            \t\tsocket PATH to use for the listening socket.\n");
 	printf("            \t\tDefault: %s\n", socket_path);
+	printf("  --socket-group GROUP\tRestrict the UNIX socket to GROUP (mode 0660) instead of\n");
+	printf("            \t\tmaking it accessible to everyone (mode 0666).\n");
 	printf("  -P, --pidfile PATH\tSpecify a different location for the pid file, or pass\n");
 	printf("            \t\tNONE to disable. Default: %s\n", DEFAULT_LOCKFILE);
 	printf("  -x, --exit\t\tNotify a running instance to exit if there are no devices\n");
@@ -556,6 +577,7 @@ static void parse_opts(int argc, char **argv)
 #endif
 		{"config-dir", required_argument, NULL, 'C'},
 		{"socket", required_argument, NULL, 'S'},
+		{"socket-group", required_argument, NULL, OPT_SOCKET_GROUP},
 		{"pidfile", required_argument, NULL, 'P'},
 		{"exit", no_argument, NULL, 'x'},
 		{"force-exit", no_argument, NULL, 'X'},
@@ -628,6 +650,14 @@ static void parse_opts(int argc, char **argv)
 				exit(2);
 			}
 			config_set_config_dir(optarg);
+			break;
+		case OPT_SOCKET_GROUP:
+			if (!*optarg || *optarg == '-') {
+				usbmuxd_log(LL_FATAL, "ERROR: --socket-group requires an argument");
+				usage();
+				exit(2);
+			}
+			socket_group = optarg;
 			break;
 		case 'S':
 			if (!*optarg || *optarg == '-') {
