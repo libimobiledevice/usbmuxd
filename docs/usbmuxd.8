@@ -65,6 +65,15 @@ this pairing without any confirmation, which leaves a pairing record for the
 device on this host. Use this option to prevent usbmuxd from pairing
 automatically.
 .TP
+.B \-P, \-\-pidfile PATH
+Specify a different location for the pid file, or pass NONE to disable it.
+Default: /var/run/usbmuxd.pid
+.TP
+.B \-f, \-\-foreground
+Obsolete and ignored; usbmuxd runs in the foreground unless \-b is given. The
+option is still accepted for compatibility with existing scripts and service
+files, and a warning is logged when it is used.
+.TP
 .B \-v, \-\-verbose
 be verbose (use twice or more to increase verbose level).
 .TP
