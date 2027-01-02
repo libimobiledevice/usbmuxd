@@ -65,6 +65,14 @@ this pairing without any confirmation, which leaves a pairing record for the
 device on this host. Use this option to prevent usbmuxd from pairing
 automatically.
 .TP
+.B \-C, \-\-config-dir PATH
+Specify a different configuration directory, used to store pair records and
+the system BUID.
+.TP
+.B \-S, \-\-socket ADDR:PORT | PATH
+Specify the source ADDR and PORT, or a UNIX socket PATH, to use for the
+listening socket. Default: /var/run/usbmuxd
+.TP
 .B \-\-socket-group GROUP
 Make the UNIX listening socket owned by group GROUP and restrict access to it
 to the owner and that group (mode 0660). Without this option, the socket is
@@ -82,6 +90,9 @@ Default: /var/run/usbmuxd.pid
 Obsolete and ignored; usbmuxd runs in the foreground unless \-b is given. The
 option is still accepted for compatibility with existing scripts and service
 files, and a warning is logged when it is used.
+.TP
+.B \-l, \-\-logfile LOGFILE
+Log (append) to LOGFILE instead of stderr or syslog.
 .TP
 .B \-v, \-\-verbose
 be verbose (use twice or more to increase verbose level).
