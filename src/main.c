@@ -700,6 +700,8 @@ static void parse_opts(int argc, char **argv)
 			if (!freopen(optarg, "a", stderr)) {
 				usbmuxd_log(LL_FATAL, "ERROR: fdreopen: %s", strerror(errno));
 			} else {
+				/* freopen() makes stderr fully buffered for regular files, so disable buffering */
+				setvbuf(stderr, NULL, _IONBF, 0);
 				use_logfile = 1;
 			}
 			break;
